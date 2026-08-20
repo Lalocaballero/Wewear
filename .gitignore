@@ -1,0 +1,29 @@
+# JavaScript dependencies and builds
+node_modules/
+build/
+dist/
+.parcel-cache/
+
+# Python virtual environments and caches
+__pycache__/
+*.py[cod]
+.Python/
+venv/
+env/
+.pytest_cache/
+
+# Local configuration and runtime data
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+instance/
+uploads/
+
+# Editor and operating-system files
+.vscode/
+.DS_Store
+Thumbs.db
+*.key

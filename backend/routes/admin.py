@@ -1,0 +1,671 @@
+from flask import Blueprint, jsonify, request, make_response, current_app
+from sqlalchemy import text, func, case
+from flask_login import current_user
+from datetime import datetime, timedelta
+from models import User, db, ClothingItem, AdminAction, Outfit, Brand, Fit, Pattern, Fabric
+from utils.decorators import admin_required
+import csv
+from io import StringIO
+import json
+
+admin_bp = Blueprint('admin_bp', __name__, url_prefix='/api/admin')
+
+@admin_bp.route('/users', methods=['GET'])
+@admin_required
+def get_users():
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 10, type=int)
+    sort_by = request.args.get('sort_by', 'created_at')
+    sort_direction = request.args.get('sort_direction', 'desc')
+    email_filter = request.args.get('email', type=str)
+    is_premium_filter = request.args.get('is_premium', type=str)
+    is_verified_filter = request.args.get('is_verified', type=str)
+
+    query = User.query
+
+    if email_filter:
+        query = query.filter(User.email.ilike(f'%{email_filter}%'))
+    if is_premium_filter is not None:
+        query = query.filter(User.is_premium == (is_premium_filter.lower() == 'true'))
+    if is_verified_filter is not None:
+        query = query.filter(User.is_verified == (is_verified_filter.lower() == 'true'))
+
+    if hasattr(User, sort_by):
+        if sort_direction == 'desc':
+            query = query.order_by(getattr(User, sort_by).desc())
+        else:
+            query = query.order_by(getattr(User, sort_by).asc())
+
+    paginated_users = query.paginate(page=page, per_page=per_page, error_out=False)
+    
+    return jsonify({
+        'users': [{
+            'id': user.id, 
+            'email': user.email, 
+            'is_admin': user.is_admin, 
+            'is_premium': user.is_premium, 
+            'is_verified': user.is_verified, 
+            'is_suspended': user.is_suspended,
+            'is_banned': user.is_banned,
+            'created_at': user.created_at,
+            'age': user.age,
+            'gender': user.gender
+        } for user in paginated_users.items],
+        'total': paginated_users.total,
+        'pages': paginated_users.pages,
+        'current_page': page
+    })
+
+@admin_bp.route('/users/<int:user_id>', methods=['GET'])
+@admin_required
+def get_user(user_id):
+    user = User.query.get_or_404(user_id)
+    return jsonify({
+        'id': user.id, 
+        'email': user.email, 
+        'is_admin': user.is_admin, 
+        'is_premium': user.is_premium, 
+        'is_verified': user.is_verified, 
+        'is_suspended': user.is_suspended,
+        'is_banned': user.is_banned,
+        'suspension_end_date': user.suspension_end_date.isoformat() if user.suspension_end_date else None,
+        'created_at': user.created_at, 
+        'location': user.location, 
+        'display_name': user.display_name
+    })
+
+@admin_bp.route('/users/<int:user_id>/set-premium', methods=['POST'])
+@admin_required
+def set_premium(user_id):
+    user = User.query.get_or_404(user_id)
+    data = request.get_json()
+    is_premium = data.get('is_premium')
+    if is_premium is None:
+        return jsonify({'error': 'Missing is_premium flag'}), 400
+    user.is_premium = is_premium
+    
+    # Log the action
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        target_user_id=user.id,
+        action_type='PREMIUM_STATUS_CHANGE',
+        details=f'Set premium status to {is_premium}'
+    )
+    db.session.add(admin_action)
+    
+    db.session.commit()
+    return jsonify({'message': f'User {user.email} premium status set to {user.is_premium}'})
+
+@admin_bp.route('/users/<int:user_id>', methods=['DELETE'])
+@admin_required
+def delete_user(user_id):
+    user = User.query.get_or_404(user_id)
+    
+    # Log the action before deleting the user
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        target_user_id=user.id,
+        action_type='USER_DELETION',
+        details='Admin deleted user.'
+    )
+    db.session.add(admin_action)
+    
+    db.session.delete(user)
+    db.session.commit()
+    return jsonify({'message': f'User {user.email} has been deleted.'})
+
+@admin_bp.route('/stats', methods=['GET'])
+@admin_required
+def get_stats():
+    total_users = User.query.count()
+    total_items = ClothingItem.query.count()
+    premium_users = User.query.filter_by(is_premium=True).count()
+    return jsonify({
+        'total_users': total_users,
+        'total_items': total_items,
+        'premium_users': premium_users
+    })
+
+@admin_bp.route('/users/<int:user_id>/suspend', methods=['POST'])
+@admin_required
+def suspend_user(user_id):
+    user = User.query.get_or_404(user_id)
+    data = request.get_json()
+    duration_days = data.get('duration', 7)
+    reason = data.get('reason', 'No reason provided.')
+
+    user.is_suspended = True
+    user.suspension_end_date = datetime.utcnow() + timedelta(days=duration_days)
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        target_user_id=user.id,
+        action_type='suspend_user',
+        details=f'Suspended for {duration_days} days. Reason: {reason}'
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+    
+    current_app.email_service.send_suspension_email(user.email, user.suspension_end_date, reason)
+    
+    return jsonify({'message': f'User {user.email} has been suspended until {user.suspension_end_date}.'})
+
+@admin_bp.route('/users/<int:user_id>/ban', methods=['POST'])
+@admin_required
+def ban_user(user_id):
+    user = User.query.get_or_404(user_id)
+    data = request.get_json()
+    reason = data.get('reason', 'No reason provided.')
+
+    user.is_banned = True
+    user.is_suspended = False
+    user.suspension_end_date = None
+
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        target_user_id=user.id,
+        action_type='ban_user',
+        details=f'Reason: {reason}'
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+
+    current_app.email_service.send_ban_email(user.email, reason)
+
+    return jsonify({'message': f'User {user.email} has been permanently banned.'})
+
+@admin_bp.route('/users/<int:user_id>/unsuspend', methods=['POST'])
+@admin_required
+def unsuspend_user(user_id):
+    user = User.query.get_or_404(user_id)
+    user.is_suspended = False
+    user.suspension_end_date = None
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        target_user_id=user.id,
+        action_type='unsuspend_user',
+        details='User suspension has been lifted.'
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+    
+    return jsonify({'message': f'User {user.email} suspension has been lifted.'})
+
+@admin_bp.route('/users/<int:user_id>/unban', methods=['POST'])
+@admin_required
+def unban_user(user_id):
+    user = User.query.get_or_404(user_id)
+    user.is_banned = False
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        target_user_id=user.id,
+        action_type='unban_user',
+        details='User ban has been lifted.'
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+    
+    return jsonify({'message': f'User {user.email} ban has been lifted.'})
+
+@admin_bp.route('/users/<int:user_id>/impersonate', methods=['POST'])
+@admin_required
+def impersonate_user(user_id):
+    user_to_impersonate = User.query.get_or_404(user_id)
+    
+    if user_to_impersonate.is_admin:
+        return jsonify({'error': 'Cannot impersonate another admin.'}), 403
+
+    impersonation_token = user_to_impersonate.get_token(salt='impersonate-salt', expires_sec=300)
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        target_user_id=user_to_impersonate.id,
+        action_type='impersonate_user',
+        details=f'Admin impersonated user for 5 minutes.'
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+    
+    return jsonify({'message': 'Impersonation token generated.', 'impersonation_token': impersonation_token})
+
+@admin_bp.route('/actions/log', methods=['GET'])
+@admin_required
+def get_admin_log():
+    logs = AdminAction.query.order_by(AdminAction.created_at.desc()).all()
+    return jsonify([log.to_dict() for log in logs])
+
+
+# ==================================
+# NEW: Analytics & Health Endpoints
+# ==================================
+
+@admin_bp.route('/analytics/daily_active_users', methods=['GET'])
+@admin_required
+def get_daily_active_users():
+    days = request.args.get('days', 30, type=int)
+    dau_data = current_app.analytics_service.get_daily_active_users(days=days)
+    return jsonify(dau_data)
+
+@admin_bp.route('/analytics/mrr', methods=['GET'])
+@admin_required
+def get_mrr():
+    mrr_data = current_app.analytics_service.get_mrr()
+    return jsonify(mrr_data)
+
+@admin_bp.route('/analytics/premium_conversion_rate', methods=['GET'])
+@admin_required
+def get_premium_conversion_rate():
+    conversion_data = current_app.analytics_service.get_premium_conversion_rate()
+    return jsonify(conversion_data)
+
+@admin_bp.route('/system/health', methods=['GET'])
+@admin_required
+def system_health():
+    # Database connectivity
+    try:
+        db.session.execute(text('SELECT 1'))
+        db_status = 'ok'
+    except Exception as e:
+        db_status = f'error: {e}'
+
+    # External Services Check
+    ai_status = 'ok' if hasattr(current_app, 'ai_service') and current_app.ai_service.client_available else 'error: not configured'
+    weather_status = 'ok' if hasattr(current_app, 'weather_service') and hasattr(current_app.weather_service, 'api_key') and current_app.weather_service.api_key else 'error: not configured'
+    email_status = 'ok' if hasattr(current_app, 'email_service') and hasattr(current_app.email_service, 'api_key') and current_app.email_service.api_key else 'error: not configured'
+
+    # Database Stats
+    try:
+        db_stats = {
+            'users': User.query.count(),
+            'items': ClothingItem.query.count(),
+            'outfits': Outfit.query.count()
+        }
+    except Exception as e:
+        db_stats = {'error': str(e)}
+
+    health_status = {
+        'status': 'ok',
+        'timestamp': datetime.utcnow().isoformat(),
+        'services': {
+            'database': db_status,
+            'ai_service': ai_status,
+            'weather_service': weather_status,
+            'email_service': email_status
+        },
+        'database_stats': db_stats
+    }
+    return jsonify(health_status)
+
+@admin_bp.route('/content/reported', methods=['GET'])
+@admin_required
+def get_reported_content():
+    """
+    Fetches content that has been reported (reported_count > 0) and
+    has not been rejected.
+    Orders by the number of reports.
+    """
+    reported_items = ClothingItem.query.filter(
+        ClothingItem.reported_count > 0,
+        ClothingItem.status != 'rejected'
+    ).order_by(ClothingItem.reported_count.desc()).all()
+    
+    return jsonify([item.to_dict() for item in reported_items])
+
+@admin_bp.route('/content/<int:item_id>/moderate', methods=['POST'])
+@admin_required
+def moderate_content(item_id):
+    """
+    Allows an admin to moderate a piece of content.
+    Actions: 'approve', 'reject', 'delete'
+    """
+    item = ClothingItem.query.get_or_404(item_id)
+    data = request.get_json()
+    action = data.get('action')
+
+    if not action in ['approve', 'reject', 'delete']:
+        return jsonify({'error': 'Invalid action specified'}), 400
+
+    if action == 'approve':
+        item.status = 'approved'
+        details = f"Approved item: {item.name} (ID: {item.id})"
+    elif action == 'reject':
+        item.status = 'rejected'
+        details = f"Rejected item: {item.name} (ID: {item.id})"
+    elif action == 'delete':
+        details = f"Deleted item: {item.name} (ID: {item.id})"
+        db.session.delete(item)
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        target_user_id=item.user_id,
+        action_type=f'moderate_content_{action}',
+        details=details
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+
+    return jsonify({'message': f"Action '{action}' performed successfully on item {item.id}."})
+
+@admin_bp.route('/data/export', methods=['GET'])
+@admin_required
+def export_data():
+    """
+    Exports user or content data in CSV or JSON format.
+    Query params:
+    - format: 'csv' or 'json' (defaults to 'json')
+    - data_type: 'users' or 'content' (defaults to 'users')
+    """
+    data_format = request.args.get('format', 'json')
+    data_type = request.args.get('data_type', 'users')
+
+    if data_type == 'users':
+        records = User.query.all()
+        # Exclude password hash from export
+        data = [{'id': r.id, 'email': r.email, 'is_admin': r.is_admin, 'is_premium': r.is_premium, 'is_verified': r.is_verified, 'created_at': r.created_at.isoformat()} for r in records]
+        filename = 'users_export'
+    elif data_type == 'content':
+        records = ClothingItem.query.all()
+        data = [r.to_dict() for r in records]
+        filename = 'content_export'
+    else:
+        return jsonify({'error': 'Invalid data_type specified'}), 400
+
+    if data_format == 'json':
+        response = jsonify(data)
+        response.headers['Content-Disposition'] = f'attachment; filename={filename}.json'
+        return response
+    elif data_format == 'csv':
+        if not data:
+            return "No data to export", 200
+
+        si = StringIO()
+        cw = csv.DictWriter(si, fieldnames=data[0].keys())
+        cw.writeheader()
+        cw.writerows(data)
+        
+        output = make_response(si.getvalue())
+        output.headers["Content-Disposition"] = f"attachment; filename={filename}.csv"
+        output.headers["Content-type"] = "text/csv"
+        return output
+    else:
+        return jsonify({'error': 'Invalid format specified'}), 400
+
+@admin_bp.route('/analytics/user_demographics', methods=['GET'])
+@admin_required
+def get_user_demographics():
+    # Gender distribution
+    gender_dist = db.session.query(
+        User.gender, 
+        func.count(User.id)
+    ).group_by(User.gender).all()
+    
+    gender_data = [{'name': gender if gender else 'Not Set', 'value': count} for gender, count in gender_dist]
+
+    # Age distribution
+    age_brackets = [
+        ('0-17', (0, 17)),
+        ('18-24', (18, 24)),
+        ('25-34', (25, 34)),
+        ('35-44', (35, 44)),
+        ('45-54', (45, 54)),
+        ('55-64', (55, 64)),
+        ('65+', (65, 999))
+    ]
+    
+    age_case_statement = case(
+        *[
+            (User.age.between(low, high), label)
+            for label, (low, high) in age_brackets
+        ],
+        else_='Not Set'
+    )
+    
+    age_dist = db.session.query(
+        age_case_statement,
+        func.count(User.id)
+    ).group_by(age_case_statement).order_by(age_case_statement).all()
+
+    age_data = [{'name': age_bracket, 'value': count} for age_bracket, count in age_dist]
+
+    return jsonify({
+        'gender_distribution': gender_data,
+        'age_distribution': age_data
+    })
+
+
+# ==================================
+# BRAND MODERATION
+# ==================================
+
+@admin_bp.route('/brands/pending', methods=['GET'])
+@admin_required
+def get_pending_brands():
+    """
+    Fetches all brands that are pending approval.
+    """
+    pending_brands = Brand.query.filter_by(is_approved=False).order_by(Brand.created_at.asc()).all()
+    return jsonify([brand.to_dict() for brand in pending_brands])
+
+@admin_bp.route('/brands/<int:brand_id>', methods=['PATCH'])
+@admin_required
+def approve_brand(brand_id):
+    """
+    Approves a brand.
+    """
+    brand = Brand.query.get_or_404(brand_id)
+    data = request.get_json()
+
+    if 'is_approved' not in data or data['is_approved'] is not True:
+        return jsonify({'error': 'Invalid request. "is_approved" must be set to true.'}), 400
+
+    brand.is_approved = True
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        action_type='approve_brand',
+        details=f"Approved brand: {brand.name} (ID: {brand.id})"
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+
+    return jsonify({'message': f"Brand '{brand.name}' has been approved.", 'brand': brand.to_dict()})
+
+@admin_bp.route('/brands/<int:brand_id>', methods=['DELETE'])
+@admin_required
+def reject_brand(brand_id):
+    """
+    Rejects (deletes) a brand submission.
+    """
+    brand = Brand.query.get_or_404(brand_id)
+    
+    brand_name = brand.name # Capture name before deleting
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        action_type='reject_brand',
+        details=f"Rejected and deleted brand submission: {brand_name} (ID: {brand.id})"
+    )
+    db.session.add(admin_action)
+    
+    db.session.delete(brand)
+    db.session.commit()
+
+    return jsonify({'message': f"Brand submission '{brand_name}' has been rejected and deleted."})
+
+
+# ==================================
+# ATTRIBUTE MODERATION (Fit, Pattern, Fabric)
+# ==================================
+
+# --- Fit Moderation ---
+
+@admin_bp.route('/fits/pending', methods=['GET'])
+@admin_required
+def get_pending_fits():
+    """
+    Fetches all fits that are pending approval.
+    """
+    pending_fits = Fit.query.filter_by(is_approved=False).order_by(Fit.created_at.asc()).all()
+    return jsonify([fit.to_dict() for fit in pending_fits])
+
+@admin_bp.route('/fits/<int:fit_id>', methods=['PATCH'])
+@admin_required
+def approve_fit(fit_id):
+    """
+    Approves a fit.
+    """
+    fit = Fit.query.get_or_404(fit_id)
+    data = request.get_json()
+
+    if 'is_approved' not in data or data['is_approved'] is not True:
+        return jsonify({'error': 'Invalid request. "is_approved" must be set to true.'}), 400
+
+    fit.is_approved = True
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        action_type='approve_fit',
+        details=f"Approved fit: {fit.name} (ID: {fit.id})"
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+
+    return jsonify({'message': f"Fit '{fit.name}' has been approved.", 'fit': fit.to_dict()})
+
+@admin_bp.route('/fits/<int:fit_id>', methods=['DELETE'])
+@admin_required
+def reject_fit(fit_id):
+    """
+    Rejects (deletes) a fit submission.
+    """
+    fit = Fit.query.get_or_404(fit_id)
+    
+    fit_name = fit.name # Capture name before deleting
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        action_type='reject_fit',
+        details=f"Rejected and deleted fit submission: {fit_name} (ID: {fit.id})"
+    )
+    db.session.add(admin_action)
+    
+    db.session.delete(fit)
+    db.session.commit()
+
+    return jsonify({'message': f"Fit submission '{fit_name}' has been rejected and deleted."})
+
+# --- Pattern Moderation ---
+
+@admin_bp.route('/patterns/pending', methods=['GET'])
+@admin_required
+def get_pending_patterns():
+    """
+    Fetches all patterns that are pending approval.
+    """
+    pending_patterns = Pattern.query.filter_by(is_approved=False).order_by(Pattern.created_at.asc()).all()
+    return jsonify([pattern.to_dict() for pattern in pending_patterns])
+
+@admin_bp.route('/patterns/<int:pattern_id>', methods=['PATCH'])
+@admin_required
+def approve_pattern(pattern_id):
+    """
+    Approves a pattern.
+    """
+    pattern = Pattern.query.get_or_404(pattern_id)
+    data = request.get_json()
+
+    if 'is_approved' not in data or data['is_approved'] is not True:
+        return jsonify({'error': 'Invalid request. "is_approved" must be set to true.'}), 400
+
+    pattern.is_approved = True
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        action_type='approve_pattern',
+        details=f"Approved pattern: {pattern.name} (ID: {pattern.id})"
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+
+    return jsonify({'message': f"Pattern '{pattern.name}' has been approved.", 'pattern': pattern.to_dict()})
+
+@admin_bp.route('/patterns/<int:pattern_id>', methods=['DELETE'])
+@admin_required
+def reject_pattern(pattern_id):
+    """
+    Rejects (deletes) a pattern submission.
+    """
+    pattern = Pattern.query.get_or_404(pattern_id)
+    
+    pattern_name = pattern.name # Capture name before deleting
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        action_type='reject_pattern',
+        details=f"Rejected and deleted pattern submission: {pattern_name} (ID: {pattern.id})"
+    )
+    db.session.add(admin_action)
+    
+    db.session.delete(pattern)
+    db.session.commit()
+
+    return jsonify({'message': f"Pattern submission '{pattern_name}' has been rejected and deleted."})
+
+# --- Fabric Moderation ---
+
+@admin_bp.route('/fabrics/pending', methods=['GET'])
+@admin_required
+def get_pending_fabrics():
+    """
+    Fetches all fabrics that are pending approval.
+    """
+    pending_fabrics = Fabric.query.filter_by(is_approved=False).order_by(Fabric.created_at.asc()).all()
+    return jsonify([fabric.to_dict() for fabric in pending_fabrics])
+
+@admin_bp.route('/fabrics/<int:fabric_id>', methods=['PATCH'])
+@admin_required
+def approve_fabric(fabric_id):
+    """
+    Approves a fabric.
+    """
+    fabric = Fabric.query.get_or_404(fabric_id)
+    data = request.get_json()
+
+    if 'is_approved' not in data or data['is_approved'] is not True:
+        return jsonify({'error': 'Invalid request. "is_approved" must be set to true.'}), 400
+
+    fabric.is_approved = True
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        action_type='approve_fabric',
+        details=f"Approved fabric: {fabric.name} (ID: {fabric.id})"
+    )
+    db.session.add(admin_action)
+    db.session.commit()
+
+    return jsonify({'message': f"Fabric '{fabric.name}' has been approved.", 'fabric': fabric.to_dict()})
+
+@admin_bp.route('/fabrics/<int:fabric_id>', methods=['DELETE'])
+@admin_required
+def reject_fabric(fabric_id):
+    """
+    Rejects (deletes) a fabric submission.
+    """
+    fabric = Fabric.query.get_or_404(fabric_id)
+    
+    fabric_name = fabric.name # Capture name before deleting
+    
+    admin_action = AdminAction(
+        admin_id=current_user.id,
+        action_type='reject_fabric',
+        details=f"Rejected and deleted fabric submission: {fabric_name} (ID: {fabric.id})"
+    )
+    db.session.add(admin_action)
+    
+    db.session.delete(fabric)
+    db.session.commit()
+
+    return jsonify({'message': f"Fabric submission '{fabric_name}' has been rejected and deleted."})
